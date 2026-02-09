@@ -1,6 +1,6 @@
 ---
 name: add-discord
-description: Add Discord as a channel. Can replace WhatsApp entirely or run alongside it. Listens to a single Discord channel for direct communication with a personal bot.
+description: Add Discord as a channel. Can replace WhatsApp entirely or run alongside it. Supports multiple Discord channels — each gets its own isolated group.
 ---
 
 # Add Discord Channel
@@ -10,7 +10,7 @@ This skill adds Discord support to NanoClaw. Users can choose to:
 1. **Replace WhatsApp** - Use Discord as the only messaging channel
 2. **Add alongside WhatsApp** - Both channels active
 
-Discord integration monitors a single channel in a single server. This is designed for personal use — the bot only listens to one configured channel.
+The bot connects to Discord and listens on **all registered channels** in the server. Each channel maps to a separate NanoClaw group with isolated filesystem and memory. The first channel can be auto-registered via `DISCORD_CHANNEL_ID` env var; additional channels are registered in the database.
 
 ## Prerequisites
 
@@ -44,7 +44,7 @@ Tell the user:
 
 Wait for user to provide the bot token.
 
-### 3. Get Channel ID
+### 3. Get Channel ID (for initial channel)
 
 Tell the user:
 
@@ -55,6 +55,8 @@ Tell the user:
 > 3. Click **Copy Channel ID**
 >
 > The ID looks like `1234567890123456789`.
+
+This is for the initial channel. Additional channels can be added later without restarting — just register them in the database.
 
 ## Questions to Ask
 
@@ -78,6 +80,8 @@ export const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN || '';
 export const DISCORD_CHANNEL_ID = process.env.DISCORD_CHANNEL_ID || '';
 export const DISCORD_ONLY = process.env.DISCORD_ONLY === 'true';
 ```
+
+`DISCORD_CHANNEL_ID` is optional — it auto-registers the first channel on startup. Additional channels are registered in the database and picked up automatically.
 
 ### Step 2: Add storeMessageDirect to Database
 
@@ -116,11 +120,13 @@ This uses the existing `db` instance from `db.ts`. No additional imports needed.
 
 Create `src/discord.ts`. The Discord module stores incoming messages to the database. It does NOT call the agent directly — the existing `startMessageLoop()` in `src/index.ts` polls all registered group JIDs and picks up Discord messages automatically.
 
+The bot listens on **all channels** in the server but only processes messages from channels registered in the database.
+
 ```typescript
 /**
- * Discord Integration - Minimal personal channel
+ * Discord Integration
  *
- * Connects to a single Discord channel for direct communication.
+ * Connects to Discord and listens on all registered channels.
  * Messages are stored to the database and picked up by the message loop.
  */
 
@@ -134,7 +140,6 @@ import {
 import {
   ASSISTANT_NAME,
   DISCORD_BOT_TOKEN,
-  DISCORD_CHANNEL_ID,
   TRIGGER_PATTERN,
 } from './config.js';
 import {
@@ -153,11 +158,6 @@ export async function connectDiscord(): Promise<void> {
     return;
   }
 
-  if (!DISCORD_CHANNEL_ID) {
-    logger.warn('DISCORD_CHANNEL_ID not set - Discord integration disabled');
-    return;
-  }
-
   client = new Client({
     intents: [
       GatewayIntentBits.Guilds,
@@ -171,15 +171,12 @@ export async function connectDiscord(): Promise<void> {
     isReady = true;
     logger.info({ user: readyClient.user.tag }, 'Discord bot connected');
     console.log(`  Discord bot: ${readyClient.user.tag}`);
-    console.log(`  Listening on channel: ${DISCORD_CHANNEL_ID}\n`);
+    console.log(`  Listening on all registered dc: channels\n`);
   });
 
   client.on(Events.MessageCreate, async (message) => {
     // Ignore bot messages
     if (message.author.bot) return;
-
-    // Only listen to the configured channel
-    if (message.channelId !== DISCORD_CHANNEL_ID) return;
 
     const discordJid = `dc:${message.channelId}`;
     const timestamp = message.createdAt.toISOString();
@@ -291,10 +288,10 @@ export function stopDiscord(): void {
 }
 ```
 
-Key differences from Telegram:
+Key design points:
 - Uses WebSocket gateway (not polling)
-- Single-channel focus via `DISCORD_CHANNEL_ID` filter
-- 2000 char message limit (vs Telegram's 4096)
+- Listens on all channels, filters by database registration
+- 2000 char message limit (auto-split)
 - No non-text message handlers (text only)
 - No `/chatid` or `/ping` commands (channel ID obtained via Developer Mode)
 
@@ -351,7 +348,7 @@ If Telegram's `tg:` routing is already there, add the `dc:` block in the same pa
 
 If Telegram is already present, add `|| c.jid.startsWith('dc:')` to the existing filter.
 
-**4g. Update `main()` function** — three changes:
+**4g. Update `main()` function** — four changes:
 
 1. Add `stopDiscord()` in the shutdown handler:
 ```typescript
@@ -363,11 +360,27 @@ If Telegram is already present, add `|| c.jid.startsWith('dc:')` to the existing
   };
 ```
 
-2. Add Discord startup before WhatsApp connection:
+2. Start Discord bot (only requires `DISCORD_BOT_TOKEN`):
 ```typescript
   // Start Discord bot if configured (independent of WhatsApp)
-  if (DISCORD_BOT_TOKEN && DISCORD_CHANNEL_ID) {
+  if (DISCORD_BOT_TOKEN) {
     await connectDiscord();
+
+    // Auto-register initial Discord channel if configured and not already registered
+    if (DISCORD_CHANNEL_ID) {
+      const jid = `dc:${DISCORD_CHANNEL_ID}`;
+      const groups = getAllRegisteredGroups();
+      if (!groups[jid]) {
+        setRegisteredGroup(jid, {
+          name: 'Discord Channel',
+          folder: MAIN_GROUP_FOLDER,
+          trigger: `@${ASSISTANT_NAME}`,
+          added_at: new Date().toISOString(),
+          requiresTrigger: false,
+        });
+        logger.info({ jid }, 'Auto-registered Discord channel from DISCORD_CHANNEL_ID env var');
+      }
+    }
   }
 ```
 
@@ -404,23 +417,35 @@ Add to `.env`:
 
 ```bash
 DISCORD_BOT_TOKEN=YOUR_BOT_TOKEN_HERE
+
+# Optional: auto-registers this channel as main group on first startup
 DISCORD_CHANNEL_ID=YOUR_CHANNEL_ID_HERE
 
 # Optional: Set to "true" to disable WhatsApp entirely
 # DISCORD_ONLY=true
 ```
 
-### Step 6: Register the Discord Channel
+### Step 6: Register Additional Channels
 
-Register the channel in SQLite:
+The first channel is auto-registered from `DISCORD_CHANNEL_ID` on startup. To add more channels:
 
 ```bash
-sqlite3 store/messages.db "INSERT OR REPLACE INTO registered_groups (jid, name, folder, trigger_pattern, added_at, requires_trigger) VALUES ('dc:CHANNEL_ID', 'Discord Channel', 'main', '@AssistantName', '$(date -Iseconds)', 0)"
+sqlite3 store/messages.db "INSERT OR REPLACE INTO registered_groups (jid, name, folder, trigger_pattern, added_at, requires_trigger) VALUES ('dc:CHANNEL_ID', 'Channel Name', 'folder-name', '@AssistantName', '$(date -Iseconds)', 0)"
 ```
 
-Replace `CHANNEL_ID` with the actual Discord channel ID, and `AssistantName` with the bot's trigger name.
+Replace:
+- `CHANNEL_ID` — the Discord channel ID (right-click > Copy Channel ID)
+- `Channel Name` — display name for this channel
+- `folder-name` — group folder under `groups/` (e.g., `work`, `projects`)
+- `AssistantName` — the bot's trigger name
 
-If registering as a non-main group, use a different folder name (e.g., `discord`) and set `requires_trigger` to `1`.
+Create the group folder and CLAUDE.md:
+```bash
+mkdir -p groups/folder-name
+# Create a CLAUDE.md for the new group (see groups/main/CLAUDE.md as a template)
+```
+
+No restart needed — the message loop picks up new registrations automatically.
 
 ### Step 7: Build and Restart
 
@@ -445,6 +470,16 @@ If user wants Discord-only:
 
 ## Features
 
+### Multi-Channel Support
+
+One Discord bot serves all registered channels. Each channel is a separate NanoClaw group with:
+- Isolated filesystem (`groups/{folder}/`)
+- Separate CLAUDE.md (memory and personality)
+- Independent session state
+- Own scheduled tasks
+
+To add a channel: register it in the database and create a group folder. The bot picks it up on the next message — no restart needed.
+
 ### Chat ID Format
 
 - **WhatsApp**: `120363336345536173@g.us` (groups) or `1234567890@s.whatsapp.net` (DM)
@@ -462,7 +497,7 @@ The bot responds when:
 
 - 2000 character message limit (auto-split)
 - Requires **Message Content Intent** enabled in Discord Developer Portal
-- Single-channel model (one `DISCORD_CHANNEL_ID`)
+- Multi-channel — listens on all server channels, processes only registered ones
 - Ignores bot messages (`message.author.bot`)
 - WebSocket-based (persistent connection, not polling)
 
@@ -472,10 +507,10 @@ The bot responds when:
 
 Check:
 1. `DISCORD_BOT_TOKEN` is set in `.env`
-2. `DISCORD_CHANNEL_ID` matches the actual channel
-3. Channel is registered: `sqlite3 store/messages.db "SELECT * FROM registered_groups WHERE jid LIKE 'dc:%'"`
-4. **Message Content Intent** is enabled in Discord Developer Portal
-5. Service is running: `systemctl --user status nanoclaw`
+2. Channel is registered: `sqlite3 store/messages.db "SELECT * FROM registered_groups WHERE jid LIKE 'dc:%'"`
+3. **Message Content Intent** is enabled in Discord Developer Portal
+4. Service is running: `systemctl --user status nanoclaw`
+5. Bot has permission to see the channel in Discord
 
 ### "Used disallowed intents" error
 
@@ -486,8 +521,9 @@ Enable **Message Content Intent** in the Discord Developer Portal:
 
 ### Bot online but not seeing messages
 
-- Verify the `DISCORD_CHANNEL_ID` matches the channel (right-click > Copy Channel ID with Developer Mode enabled)
-- Check logs for "Listening on channel:" to confirm the correct ID
+- Check channel is registered: `sqlite3 store/messages.db "SELECT * FROM registered_groups WHERE jid LIKE 'dc:%'"`
+- Check logs for "Discord message stored" entries
+- Verify bot has **View Channels** permission for the channel in Discord
 
 ### Getting channel ID
 
@@ -503,9 +539,10 @@ To remove Discord integration:
 3. Remove `sendDiscordMessage` / `setDiscordTyping` routing from `sendMessage()` and `setTyping()`
 4. Remove `connectDiscord()` / `stopDiscord()` calls from `main()`
 5. Remove `DISCORD_ONLY` conditional in `main()`
-6. Revert `getAvailableGroups()` filter to remove `dc:` check
-7. Remove `storeMessageDirect` from `src/db.ts` (only if no other channel uses it)
-8. Remove Discord config from `src/config.ts`
-9. Remove Discord registrations: `sqlite3 store/messages.db "DELETE FROM registered_groups WHERE jid LIKE 'dc:%'"`
-10. Uninstall: `npm uninstall discord.js` (keep `dotenv` if other things use it)
-11. Rebuild: `npm run build && systemctl --user restart nanoclaw`
+6. Remove auto-registration block from `main()`
+7. Revert `getAvailableGroups()` filter to remove `dc:` check
+8. Remove `storeMessageDirect` from `src/db.ts` (only if no other channel uses it)
+9. Remove Discord config from `src/config.ts`
+10. Remove Discord registrations: `sqlite3 store/messages.db "DELETE FROM registered_groups WHERE jid LIKE 'dc:%'"`
+11. Uninstall: `npm uninstall discord.js` (keep `dotenv` if other things use it)
+12. Rebuild: `npm run build && systemctl --user restart nanoclaw`
